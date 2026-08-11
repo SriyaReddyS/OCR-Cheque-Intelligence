@@ -155,4 +155,4 @@ The next step is to extend the extraction pipeline with fraud-focused validation
 
 The full model development process, validation strategy, OCR pipeline, and real-world generalization experiments are documented in:
 
-`notebooks/cheque_intelligence.ipynb`
+`notebooks/OCR_Cheque_Field_Detection.ipynb`

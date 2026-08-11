@@ -1,86 +1,78 @@
-# Cheque Field Extraction — v1
+# Cheque Field Extraction
 
-Takes a cheque image, returns structured JSON of its components.
+A computer vision and OCR pipeline for extracting structured information from cheque images.
 
-**Trained detector** (from SSBI annotations): `signature`, `amount`, `amount_words`, `date`, `payee`
-**Heuristic layer** (no training data exists): `bank_name`, `account_number`, `cheque_number`, `micr_line`
+The pipeline uses a YOLO detector to locate key cheque fields and OCR to extract their contents. It currently detects `signature`, `amount`, `amount_words`, `date`, and `payee`. Additional fields such as `bank_name`, `account_number`, `cheque_number`, and `micr_line` are extracted using rule-based heuristics.
 
-Signature is localisation-only — verification is explicitly out of scope for v1.
+Signature detection only identifies whether and where a signature is present. Signature verification is outside the scope of the current version.
 
----
+## How It Works
 
-## 1. Setup
+The pipeline has three main stages:
 
-### Get the code into VS Code
-Put this folder wherever you keep projects, then `File > Open Folder` in VS Code.
+1. **Field detection** – YOLO identifies the location of key fields on the cheque.
+2. **OCR** – Detected regions are cropped and passed through OCR to extract their contents.
+3. **Post-processing** – OCR results are parsed and combined with heuristic extraction for fields that are not annotated in the training dataset.
 
-### Create the environment
+The final output is a structured JSON file along with an annotated copy of the cheque image.
 
-**Windows (PowerShell):**
-```powershell
-python -m venv .venv
-.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-```
+## Dataset
 
-If PowerShell blocks activation:
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-```
+The detector is trained on the [SSBI cheque dataset](https://github.com/saifkhichi96/ssbi-dataset).
 
-**macOS / Linux:**
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-```
+SSBI provides COCO annotations for the main cheque fields. The annotations are converted to YOLO format before training.
 
-### GPU (optional but strongly recommended)
-`pip install -r requirements.txt` gives you CPU-only torch. For NVIDIA GPU:
-```powershell
-pip uninstall torch torchvision -y
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
-```
-No GPU? Training will take hours instead of ~30 min. Use Google Colab for the
-training step and bring `best.pt` back locally for inference.
+For validation, the project uses a **template-based split** rather than a random image split. Three complete cheque templates are held out from training so that validation measures how well the detector generalizes to cheque layouts it has not seen before.
 
-### VS Code
-Install the **Python** extension, then `Ctrl+Shift+P` → "Python: Select Interpreter"
-→ pick `.venv`.
+The dataset contains 3,052 images and 13,621 mapped bounding boxes across the target fields.
 
----
+## Project Structure
 
-## 2. Get the data
-
-Clone the SSBI dataset repo and follow its download instructions:
-```bash
-git clone https://github.com/saifkhichi96/ssbi-dataset.git
-```
-
-Arrange it like this (this is the layout the scripts assume):
-
-```
-cheque-parser/
-├── data/
-│   └── ssbi/
-│       ├── annotations/
-│       │   ├── instances_train.json
-│       │   └── instances_val.json      # if provided
-│       ├── train/                      # the .jpg check images
-│       └── val/                        # if provided
+```text
+cheque-field-extraction/
+├── notebooks/
+│   └── cheque_intelligence.ipynb
 ├── src/
-└── requirements.txt
+│   ├── coco_to_yolo.py
+│   ├── train.py
+│   ├── predict.py
+│   └── ...
+├── requirements.txt
+└── README.md
 ```
 
-Verify everything:
+The notebook contains the full experimentation and evaluation workflow, while the scripts in `src/` handle preprocessing, training, and inference.
+
+## Setup
+
+Clone the repository and create a virtual environment:
+
 ```bash
-python src/check_setup.py
+python -m venv .venv
 ```
 
----
+Install the dependencies:
 
-## 3. Convert annotations to YOLO format
+```bash
+pip install -r requirements.txt
+```
+
+A CUDA-enabled GPU is recommended for training, although inference can also run on CPU.
+
+## Preparing the Data
+
+Download the SSBI dataset and place it under:
+
+```text
+data/ssbi/
+├── annotations/
+│   ├── instances_train.json
+│   └── instances_val.json
+├── train/
+└── val/
+```
+
+Convert the COCO annotations to YOLO format:
 
 ```bash
 python src/coco_to_yolo.py \
@@ -90,146 +82,77 @@ python src/coco_to_yolo.py \
     --split-strategy template
 ```
 
-If you also have val annotations, add `--val-ann ... --val-images-dir ...` and
-the split flags are ignored.
+If separate validation annotations are available, they can also be passed directly to the conversion script.
 
-**About `--split-strategy`:**
-- `random` — shuffles images. Same ~20 templates appear in both train and val,
-  so scores look great but tell you little about generalisation.
-- `template` — holds out 3 entire templates. Harder, and much more honest about
-  whether the model learned "cheque field layout" vs "memorised these 20 designs".
-  Use this one for any number you plan to report.
+## Training
 
-Expected output with the train file alone:
-```
-3052 images, 13621 mapped boxes
-held out 3/20 templates for val
-[train] 2607 images | boxes: {'signature': 2607, 'amount': 2607, 'amount_words': 2607, 'date': 2309, 'payee': 1561}
-[val]    445 images | ...
-```
-
-Note `payee` appears on only ~56% of images — some templates have no payee line.
-That class imbalance is expected, not a bug.
-
----
-
-## 4. Train
+Train the field detector with:
 
 ```bash
 python src/train.py --data dataset/data.yaml
 ```
 
-Common adjustments:
-```bash
-# better accuracy, slower
-python src/train.py --data dataset/data.yaml --model yolo11s.pt --imgsz 1280 --epochs 100
+The default configuration uses 1024px images to preserve smaller cheque fields that can lose detail at lower resolutions.
 
-# out of VRAM
-python src/train.py --data dataset/data.yaml --batch 2
+Rotation, shear, perspective, translation, and other augmentations are also applied during training to reduce the gap between the clean synthetic training images and real scanned or photographed cheques.
 
-# Windows dataloader crashes
-python src/train.py --data dataset/data.yaml --workers 0
+Horizontal flipping is disabled because cheque layout and text direction are spatially meaningful.
 
-# no GPU
-python src/train.py --data dataset/data.yaml --device cpu --imgsz 640 --epochs 20
+The best model weights are saved to:
+
+```text
+runs/detect/cheque_fields/weights/best.pt
 ```
 
-Weights land in `runs/detect/cheque_fields/weights/best.pt`.
+## Inference
 
-Two defaults worth understanding:
-- **`imgsz=1024`, not 640.** Cheque fields are small text regions in very wide
-  images (SSBI ranges from 522×216 to 3053×1375). At 640 the fields get squashed
-  and recall on `date`/`amount` drops noticeably.
-- **Rotation/shear/perspective augmentation is on** even though every SSBI
-  annotation has `rotation=0.0` and `occluded=False`. The training data is
-  perfectly flat, digitally composited, and noise-free. Without these augs the
-  model falls apart on any real scanned or photographed cheque.
-- **Horizontal flip is off.** Text and cheque layout are direction-dependent;
-  flipping teaches nonsense.
-
----
-
-## 5. Predict
+Run the complete detection and OCR pipeline on an image:
 
 ```bash
-# single image
-python src/predict.py --weights runs/detect/cheque_fields/weights/best.pt \
-                      --image path/to/cheque.jpg
-
-# a folder
-python src/predict.py --weights runs/detect/cheque_fields/weights/best.pt \
-                      --image-dir samples/ --out-dir outputs/
-
-# Indian cheques (Hindi labels alongside English)
-python src/predict.py --weights ... --image cheque.jpg --langs en hi
-
-# keep the cropped field images for debugging
-python src/predict.py --weights ... --image cheque.jpg --save-crops
+python src/predict.py \
+    --weights runs/detect/cheque_fields/weights/best.pt \
+    --image path/to/cheque.jpg
 ```
 
-First run downloads ~100MB of EasyOCR weights — needs internet once.
+A folder of images can also be processed:
 
-Output per image: `<name>.json` plus `<name>_annotated.jpg` with boxes drawn.
-
-```json
-{
-  "file": "cheque.jpg",
-  "image_size": {"width": 2245, "height": 908},
-  "fields": {
-    "payee":        {"value": "Cody Costello", "bbox": [182,209,484,303], "detection_confidence": 0.94, "ocr_confidence": 0.88, "method": "detector"},
-    "amount":       {"value": "918", "parsed_amount": 918.0, "bbox": [...], "method": "detector"},
-    "amount_words": {"value": "Thirty-five thousand", "bbox": [...], "method": "detector"},
-    "date":         {"value": "19/02/2021", "parsed_date": "19/02/2021", "bbox": [...], "method": "detector"},
-    "signature":    {"value": null, "present": true, "bbox": [...], "method": "detector"},
-    "bank_name":    {"value": "National Bank", "confidence": 0.94, "method": "heuristic"},
-    "account_number": {"value": null, "confidence": 0.0, "method": "heuristic"},
-    "cheque_number":  {"value": "0000", "confidence": 0.91, "method": "heuristic"},
-    "micr_line":      {"value": "000000000 00000000 0000", "confidence": 0.87, "method": "heuristic"}
-  }
-}
+```bash
+python src/predict.py \
+    --weights runs/detect/cheque_fields/weights/best.pt \
+    --image-dir samples/ \
+    --out-dir outputs/
 ```
 
----
+Each image produces:
 
-## Known limitations (state these in your writeup)
+* a structured JSON file containing the extracted fields
+* an annotated image showing the detected regions
 
-1. **`bank_name` / `account_number` / `cheque_number` / `micr_line` are rule-based,
-   not learned.** SSBI has zero annotations for them. The heuristics score
-   candidates from full-page OCR by position, text size, and label proximity.
-   They work reasonably on clean scans and degrade fast on noisy ones. Replacing
-   these with real detector classes is the obvious v2 — it needs hand-annotation.
 
-2. **No amount cross-validation.** Normally you'd check the courtesy amount
-   (digits) against the legal amount (words) as a fraud signal. You can't learn
-   that from SSBI: the two values are independently randomised by the generator
-   and routinely disagree (e.g. `$918` next to "Thirty-five thousand"). Needs a
-   corrected synthetic generator or different data.
+## Limitations
 
-3. **Amount-in-words is extracted as raw text, not parsed to a number.** Indian
-   cheques use the lakh/crore system ("Seventy One lakh Sixty five thousand"),
-   Western ones use thousand/million. Locale-aware parsing is a v2 item.
+The detector is trained primarily on synthetic cheque images, so performance can degrade on real cheques with unfamiliar layouts, handwriting, blur, shadows, skew, or other image artifacts.
 
-4. **Handwriting OCR is the weak link.** EasyOCR is trained mostly on printed
-   text. Handwritten `amount_words` and `payee` will have visibly lower accuracy
-   than printed fields. TrOCR fine-tuned on handwriting is the upgrade path.
-   Treat low `ocr_confidence` as "flag for human review", not as a failure.
+`bank_name`, `account_number`, `cheque_number`, and `micr_line` are currently extracted using heuristics because the SSBI dataset does not provide annotations for these fields.
 
-5. **Domain gap.** Trained purely on synthetic composites with no skew, blur,
-   shadow, or occlusion. The augmentation settings partially compensate but do
-   not replace real training data.
+Handwritten text remains one of the more difficult parts of the pipeline, particularly for payee names and written amounts.
 
-6. **One box per field.** `run_detection` keeps only the highest-confidence
-   detection per class, since a cheque has exactly one of each. Remove that
-   collapse if you ever handle multi-signature cheques.
+The current version also does not verify signatures or determine whether a cheque is fraudulent. It provides the field extraction layer that can support those downstream checks.
 
----
+## Future Work
 
-## Suggested demo flow
+The next step is to extend the extraction pipeline with fraud-focused validation, including:
 
-1. Train on SSBI with `--split-strategy template`, report mAP per class.
-2. Run `predict.py` on held-out SSBI images → clean JSON, good numbers.
-3. Run the same weights on a handful of **BCSD** images (real cheques, never seen
-   in training) → qualitative "does it generalise" section. Expect the trained
-   fields to mostly transfer and the heuristics to be hit-or-miss on real bank
-   layouts. That contrast is a genuinely interesting result to write up, not a
-   failure.
+* comparing numeric and written cheque amounts
+* signature verification
+* MICR and account-format validation
+* duplicate cheque detection
+* image tampering detection
+* confidence-based human review
+* training and evaluation on a larger set of real cheque images
+
+## Notebook
+
+The full model development process, validation strategy, OCR pipeline, and real-world generalization experiments are documented in:
+
+`notebooks/cheque_intelligence.ipynb`
